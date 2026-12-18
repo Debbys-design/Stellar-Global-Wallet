@@ -11,6 +11,12 @@ export function isValidSlippageBps(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_SLIPPAGE_BPS;
 }
 
+function assertValidSlippageBps(bps: number): void {
+  if (!isValidSlippageBps(bps)) {
+    throw new RangeError(`Slippage must be an integer between 0 and ${MAX_SLIPPAGE_BPS} bps, got ${bps}`);
+  }
+}
+
 /**
  * Strict-send `destMin`: the least the destination must receive, i.e. the
  * quoted amount less `bps` basis points, rounded *down* to a stroop so the
@@ -19,6 +25,7 @@ export function isValidSlippageBps(value: unknown): value is number {
  * Integer stroop arithmetic throughout — never floats.
  */
 export function minReceiveAfterSlippage(quotedAmount: string, bps: number): string {
+  assertValidSlippageBps(bps);
   const floored = (toStroops(quotedAmount) * (BPS_DENOMINATOR - BigInt(bps))) / BPS_DENOMINATOR;
   return fromStroops(floored > 0n ? floored : 1n);
 }
@@ -28,6 +35,7 @@ export function minReceiveAfterSlippage(quotedAmount: string, bps: number): stri
  * amount plus `bps` basis points, rounded *up* to a stroop.
  */
 export function maxSendAfterSlippage(quotedAmount: string, bps: number): string {
+  assertValidSlippageBps(bps);
   const scaled = toStroops(quotedAmount) * (BPS_DENOMINATOR + BigInt(bps));
   return fromStroops((scaled + BPS_DENOMINATOR - 1n) / BPS_DENOMINATOR);
 }

@@ -16,6 +16,13 @@ npm run type-check
 The `.env.example` points at a real testnet contract with a demo user, so read
 endpoints work without deploying anything.
 
+## Slippage bounds
+
+`utils/slippage.ts` computes minimum and maximum amounts from a slippage
+value. Slippage is validated at the edge: values below `0` or above the
+configured maximum (including `100%`, which would accept zero) are rejected
+with a stable error code rather than silently producing unsafe amounts.
+
 ## Testnet reset handling
 
 Testnet is periodically reset, which wipes deployed contracts and funded
