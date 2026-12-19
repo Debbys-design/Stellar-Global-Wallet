@@ -7,7 +7,44 @@ import crypto from 'crypto';
  * new device, new destination, velocity, unusual amount, and recent
  * recovery/limit changes. Identifiers are hashed (pseudonymized) before being
  * stored or compared so raw addresses/device ids never leave the process.
+ *
+ * All I/O-adjacent seams (clock, hashing) are injectable ports so the scoring
+ * logic is unit-testable without Horizon, Soroban RPC, or Postgres (#386).
  */
+
+// ---------------------------------------------------------------------------
+// Ports: injectable clock and hash seams
+// ---------------------------------------------------------------------------
+
+export interface TimestampProvider {
+  now(): number;
+}
+
+export interface HashProvider {
+  hash(value: string): string;
+}
+
+/** Production clock backed by Date.now(). */
+export class SystemTimestampProvider implements TimestampProvider {
+  public now(): number {
+    return Date.now();
+  }
+}
+
+/** Production HMAC-SHA256 pseudonymizer keyed by RISK_HASH_SALT. */
+export class SystemHashProvider implements HashProvider {
+  private readonly salt: string;
+
+  constructor(salt: string) {
+    this.salt = salt;
+  }
+
+  public hash(value: string): string {
+    return crypto.createHmac('sha256', this.salt).update(value).digest('hex');
+  }
+}
+
+const DEFAULT_SALT = 'stellar-wallet-risk';
 
 export type RiskSignal =
   | 'new_device'
@@ -67,9 +104,10 @@ function loadConfig(): RiskConfig {
 }
 
 /** Pseudonymize an identifier so stored risk data is not directly identifying. */
-export function pseudonymize(value: string): string {
-  const salt = process.env.RISK_HASH_SALT || 'stellar-wallet-risk';
-  return crypto.createHmac('sha256', salt).update(value).digest('hex');
+export function pseudonymize(value: string, hashProvider?: HashProvider): string {
+  const provider =
+    hashProvider ?? new SystemHashProvider(process.env.RISK_HASH_SALT || DEFAULT_SALT);
+  return provider.hash(value);
 }
 
 interface VelocityEntry {
@@ -96,9 +134,14 @@ function getState(accountKey: string): AccountRiskState {
 }
 
 /** Record that a recovery or spending-limit change happened for an account. */
-export function recordRecoveryOrLimitChange(account: string): void {
-  const s = getState(pseudonymize(account));
-  s.lastRecoveryOrLimitChangeAt = Date.now();
+export function recordRecoveryOrLimitChange(
+  account: string,
+  timestampProvider?: TimestampProvider,
+  hashProvider?: HashProvider,
+): void {
+  const clock = timestampProvider ?? new SystemTimestampProvider();
+  const s = getState(pseudonymize(account, hashProvider));
+  s.lastRecoveryOrLimitChangeAt = clock.now();
 }
 
 export interface RiskInput {
@@ -112,24 +155,34 @@ export interface RiskInput {
  * Assess risk for an outgoing payment build. Does not mutate velocity history;
  * call {@link recordBuild} after a successful build to advance velocity state.
  */
-export function assessRisk(input: RiskInput, config: RiskConfig = loadConfig()): RiskAssessment {
-  const accountKey = pseudonymize(input.account);
+export function assessRisk(
+  input: RiskInput,
+  config: RiskConfig = loadConfig(),
+  timestampProvider?: TimestampProvider,
+  hashProvider?: HashProvider,
+): RiskAssessment {
+  const clock = timestampProvider ?? new SystemTimestampProvider();
+  const accountKey = pseudonymize(input.account, hashProvider);
   const s = getState(accountKey);
   const reasons: RiskReason[] = [];
-  const now = Date.now();
+  const now = clock.now();
 
   // New device
   if (input.deviceId) {
-    const deviceKey = pseudonymize(input.deviceId);
+    const deviceKey = pseudonymize(input.deviceId, hashProvider);
     if (!s.knownDevices.has(deviceKey)) {
       reasons.push({ signal: 'new_device', weight: 25, detail: 'Unrecognized device' });
     }
   }
 
   // New destination
-  const destKey = pseudonymize(input.destination);
+  const destKey = pseudonymize(input.destination, hashProvider);
   if (!s.knownDestinations.has(destKey)) {
-    reasons.push({ signal: 'new_destination', weight: 20, detail: 'First payment to this destination' });
+    reasons.push({
+      signal: 'new_destination',
+      weight: 20,
+      detail: 'First payment to this destination',
+    });
   }
 
   // Velocity
@@ -139,7 +192,9 @@ export function assessRisk(input: RiskInput, config: RiskConfig = loadConfig()):
     reasons.push({
       signal: 'velocity',
       weight: 30,
-      detail: `${recent.length} builds in the last ${Math.round(config.velocityWindowMs / 60000)}m`,
+      detail: `${recent.length} builds in the last ${Math.round(
+        config.velocityWindowMs / 60000,
+      )}m`,
     });
   }
 
@@ -167,7 +222,8 @@ export function assessRisk(input: RiskInput, config: RiskConfig = loadConfig()):
   }
 
   const score = Math.min(100, reasons.reduce((sum, r) => sum + r.weight, 0));
-  const level: RiskAssessment['level'] = score >= config.stepUpThreshold ? 'high' : score >= 30 ? 'medium' : 'low';
+  const level: RiskAssessment['level'] =
+    score >= config.stepUpThreshold ? 'high' : score >= 30 ? 'medium' : 'low';
 
   return {
     score,
@@ -178,11 +234,17 @@ export function assessRisk(input: RiskInput, config: RiskConfig = loadConfig()):
 }
 
 /** Advance velocity/known-entity state after a build is issued. */
-export function recordBuild(input: RiskInput, config: RiskConfig = loadConfig()): void {
-  const s = getState(pseudonymize(input.account));
-  const now = Date.now();
-  if (input.deviceId) s.knownDevices.add(pseudonymize(input.deviceId));
-  s.knownDestinations.add(pseudonymize(input.destination));
+export function recordBuild(
+  input: RiskInput,
+  config: RiskConfig = loadConfig(),
+  timestampProvider?: TimestampProvider,
+  hashProvider?: HashProvider,
+): void {
+  const clock = timestampProvider ?? new SystemTimestampProvider();
+  const s = getState(pseudonymize(input.account, hashProvider));
+  const now = clock.now();
+  if (input.deviceId) s.knownDevices.add(pseudonymize(input.deviceId, hashProvider));
+  s.knownDestinations.add(pseudonymize(input.destination, hashProvider));
   s.velocity.push({ at: now });
   const windowStart = now - config.velocityWindowMs;
   s.velocity = s.velocity.filter((e) => e.at >= windowStart);

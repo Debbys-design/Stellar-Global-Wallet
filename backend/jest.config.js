@@ -44,5 +44,17 @@ module.exports = {
       functions: 80,
       lines: 80,
     },
+    "./src/services/sep30Recovery.ts": {
+      statements: 80,
+      branches: 80,
+      functions: 80,
+      lines: 80,
+    },
+    "./src/services/riskEngine.ts": {
+      statements: 80,
+      branches: 80,
+      functions: 80,
+      lines: 80,
+    },
   },
 };

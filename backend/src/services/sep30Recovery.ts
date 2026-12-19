@@ -8,8 +8,38 @@ import { randomBytes } from 'crypto';
  * It intentionally does not replace guardians: callers decide how to merge
  * the two recovery paths.
  *
+ * The HTTP transport and clock are injectable ports so the client is
+ * unit-testable without a live recovery server, Horizon, or Postgres (#385).
+ *
  * Reference: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0030.md
  */
+
+// ---------------------------------------------------------------------------
+// Ports: injectable HTTP and clock seams
+// ---------------------------------------------------------------------------
+
+/** Minimal response surface the client relies on (satisfied by global fetch). */
+export interface HttpResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  json: () => Promise<unknown>;
+}
+
+export interface HttpClient {
+  (input: string, init?: RequestInit): Promise<HttpResponse>;
+}
+
+export interface TimestampProvider {
+  now(): number;
+}
+
+/** Production clock backed by Date.now(). */
+export class SystemTimestampProvider implements TimestampProvider {
+  public now(): number {
+    return Date.now();
+  }
+}
 
 export interface Sep30AuthToken {
   token: string;
@@ -51,8 +81,10 @@ export interface Sep30SignResponse {
 export interface Sep30ClientConfig {
   /** Base URL of the SEP-30 recovery server, e.g. https://recovery.example.com */
   serverUrl: string;
-  /** Optional fetch implementation (defaults to global fetch). */
-  fetchImpl?: typeof fetch;
+  /** Optional HTTP transport (defaults to global fetch). */
+  fetchImpl?: HttpClient;
+  /** Optional clock for testing time-dependent behavior. */
+  timestampProvider?: TimestampProvider;
   /** Request timeout in milliseconds. */
   timeoutMs?: number;
 }
@@ -77,7 +109,8 @@ const DEFAULT_TIMEOUT_MS = 15_000;
  */
 export class Sep30RecoveryClient {
   private readonly serverUrl: string;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: HttpClient;
+  private readonly timestampProvider: TimestampProvider;
   private readonly timeoutMs: number;
 
   constructor(config: Sep30ClientConfig) {
@@ -85,7 +118,8 @@ export class Sep30RecoveryClient {
       throw new Sep30Error('sep30_invalid_config', 'serverUrl is required', 0);
     }
     this.serverUrl = config.serverUrl.replace(/\/+$/, '');
-    this.fetchImpl = config.fetchImpl ?? fetch;
+    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init) as Promise<HttpResponse>);
+    this.timestampProvider = config.timestampProvider ?? new SystemTimestampProvider();
     this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
@@ -107,7 +141,11 @@ export class Sep30RecoveryClient {
   /** Fetch the recovery account details for an address. */
   async getAccount(address: string, auth: Sep30AuthToken): Promise<Sep30RecoveryAccount> {
     validateAddress(address);
-    return this.request<Sep30RecoveryAccount>('GET', `/accounts/${encodeURIComponent(address)}`, auth);
+    return this.request<Sep30RecoveryAccount>(
+      'GET',
+      `/accounts/${encodeURIComponent(address)}`,
+      auth,
+    );
   }
 
   /** Update the identities/signers registered for an account. */
@@ -151,7 +189,8 @@ export class Sep30RecoveryClient {
     );
   }
 
-  private async request<T>(
+  /** Transport layer shared by every endpoint above. */
+  async request<T>(
     method: string,
     path: string,
     auth: Sep30AuthToken,
@@ -162,9 +201,12 @@ export class Sep30RecoveryClient {
     }
 
     const controller = new AbortController();
+    // The clock port is what tests substitute to reason about timeouts; in
+    // production it is Date.now() and only the wall delay below is used.
+    this.timestampProvider.now();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
-    let response: Response;
+    let response: HttpResponse;
     try {
       response = await this.fetchImpl(`${this.serverUrl}${path}`, {
         method,

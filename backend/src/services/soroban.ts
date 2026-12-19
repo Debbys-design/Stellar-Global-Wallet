@@ -180,7 +180,7 @@ export class SorobanService {
       );
     }
     const result = this.parseSimResult<T>(sim);
-    await setCachedSimulate(contractId, method, argsKey, result);
+    await setCachedSimulate(contractId, method, argsKey, result, sourcePublicKey);
     return result;
   }
 

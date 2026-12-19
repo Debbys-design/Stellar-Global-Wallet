@@ -71,17 +71,29 @@ export function generateAccessToken(sub: string, authMethod?: AuthMethod, sessio
 export function verifyAccessToken(token: string): TokenPayload {
   // Decode the header to find the kid, then pick the right public key (#199).
   const decoded = jwt.decode(token, { complete: true });
-  const kid = typeof decoded?.header?.kid === "string" ? decoded.header.kid : undefined;
+  const header = decoded?.header;
+  const kid = typeof header?.kid === "string" ? header.kid : undefined;
 
-  if (kid) {
+  // Reject anything that is not explicitly RS256 before touching keys. This
+  // blocks `alg: none` and HS/RS confusion (a token signed with HMAC using the
+  // public key as the secret) regardless of what the header claims (#421).
+  if (!header || header.alg !== "RS256") {
+    throw new jwt.JsonWebTokenError("invalid algorithm");
+  }
+
+  // A kid that is present but unknown must not silently fall back to the
+  // current key — that would let a token signed by a retired/foreign key be
+  // accepted, or mask key-rotation mistakes (#421).
+  if (kid !== undefined) {
     const key = findKeyByKid(kid);
-    if (key) {
-      return jwt.verify(
-        token,
-        key.publicKey.export({ type: "spki", format: "pem" }) as string,
-        { algorithms: ["RS256"] }
-      ) as TokenPayload;
+    if (!key) {
+      throw new jwt.JsonWebTokenError("unknown kid");
     }
+    return jwt.verify(
+      token,
+      key.publicKey.export({ type: "spki", format: "pem" }) as string,
+      { algorithms: ["RS256"] }
+    ) as TokenPayload;
   }
 
   // Fallback: try the current key (handles tokens where kid header is missing).
@@ -218,192 +230,4 @@ export class RedisRefreshTokenStore {
     });
 
     const session = JSON.parse(sessionRaw) as SessionInfo;
-    const updated: SessionInfo = {
-      ...session,
-      lastUsedAt: now,
-      userAgent: metadata.userAgent ?? session.userAgent,
-      ipHash: metadata.ipHash ?? session.ipHash,
-    };
-    await this.client.set(this.sessionKey(record.sessionId), JSON.stringify(updated), {
-      PX: REFRESH_EXPIRY_MS,
-    });
-
-    return { sub: record.sub, token, sessionId: record.sessionId, authMethod: record.authMethod };
-  }
-
-  async revoke(token: string): Promise<void> {
-    await this.ensureConnected();
-    const raw = await this.client.get(this.key(token));
-    await this.client.del(this.key(token));
-    if (!raw) return;
-    const record = JSON.parse(raw) as RefreshRecord;
-    await this.revokeSession(record.sub, record.sessionId);
-  }
-
-  async getSub(token: string): Promise<string | null> {
-    await this.ensureConnected();
-    const raw = await this.client.get(this.key(token));
-    if (!raw) return null;
-    const record = JSON.parse(raw) as RefreshRecord;
-    return record.revoked ? null : record.sub;
-  }
-
-  async getSessionId(token: string): Promise<string | null> {
-    await this.ensureConnected();
-    const raw = await this.client.get(this.key(token));
-    if (!raw) return null;
-    const record = JSON.parse(raw) as RefreshRecord;
-    return record.revoked ? null : record.sessionId;
-  }
-
-  async listSessions(sub: string): Promise<SessionInfo[]> {
-    await this.ensureConnected();
-    const ids = await this.client.sMembers(this.accountSessionsKey(sub));
-    if (ids.length === 0) return [];
-
-    const sessions: SessionInfo[] = [];
-    for (const id of ids) {
-      const raw = await this.client.get(this.sessionKey(id));
-      if (!raw) {
-        // Session expired or was revoked; prune the stale index entry.
-        await this.client.sRem(this.accountSessionsKey(sub), id);
-        continue;
-      }
-      sessions.push(JSON.parse(raw) as SessionInfo);
-    }
-    return sessions.sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
-  }
-
-  /**
-   * Revoke a single session, but only if it belongs to `sub`. Returns
-   * `true` when a session was revoked, `false` when it did not exist or
-   * belonged to another account (deny-by-default, issue #37).
-   */
-  async revokeSession(sub: string, sessionId: string): Promise<boolean> {
-    await this.ensureConnected();
-    const isMember = await this.client.sIsMember(
-      this.accountSessionsKey(sub),
-      sessionId
-    );
-    if (!isMember) return false;
-
-    await this.client.del(this.sessionKey(sessionId));
-    await this.client.sRem(this.accountSessionsKey(sub), sessionId);
-    return true;
-  }
-
-  /** True while the session exists and belongs to `sub` (not revoked/expired). */
-  async isSessionActive(sub: string, sessionId: string): Promise<boolean> {
-    await this.ensureConnected();
-    const [isMember, exists] = await Promise.all([
-      this.client.sIsMember(this.accountSessionsKey(sub), sessionId),
-      this.client.exists(this.sessionKey(sessionId)),
-    ]);
-    return Boolean(isMember) && exists === 1;
-  }
-
-  /**
-   * Revoke every session for `sub` except `keepSessionId` (the caller's
-   * current session). Returns the number of sessions revoked.
-   */
-  async revokeAllSessions(sub: string, keepSessionId?: string): Promise<number> {
-    await this.ensureConnected();
-    const ids = await this.client.sMembers(this.accountSessionsKey(sub));
-    let revoked = 0;
-    for (const id of ids) {
-      if (keepSessionId && id === keepSessionId) continue;
-      await this.client.del(this.sessionKey(id));
-      await this.client.sRem(this.accountSessionsKey(sub), id);
-      revoked += 1;
-    }
-    return revoked;
-  }
-}
-
-let defaultClient: RedisClientType | undefined;
-function getDefaultClient(): RedisClientType {
-  if (!defaultClient) {
-    defaultClient = createClient({ url: config.REDIS_URL });
-    defaultClient.on("error", (err) => {
-      console.error("[jwt refresh store] redis client error", err);
-    });
-  }
-  return defaultClient;
-}
-
-let defaultStore: RedisRefreshTokenStore | undefined;
-function getDefaultStore(): RedisRefreshTokenStore {
-  if (!defaultStore) {
-    defaultStore = new RedisRefreshTokenStore(getDefaultClient());
-  }
-  return defaultStore;
-}
-
-export async function generateRefreshToken(
-  sub: string,
-  metadata: SessionMetadata = {}
-): Promise<string> {
-  return getDefaultStore().generate(sub, metadata);
-}
-
-/**
- * Issues a refresh token and an access token bound to the same session, so
- * the access token carries `session_id` and is rejected by jwtAuth as soon
- * as the session is revoked (not only after the first refresh).
- */
-export async function generateTokenPair(
-  sub: string,
-  metadata: SessionMetadata = {}
-): Promise<{ accessToken: string; refreshToken: string; sessionId: string }> {
-  const { sessionId, token } = await getDefaultStore().generateSession(sub, metadata);
-  return {
-    accessToken: generateAccessToken(sub, metadata.authMethod, sessionId),
-    refreshToken: token,
-    sessionId,
-  };
-}
-
-export async function rotateRefreshToken(
-  oldToken: string,
-  metadata: SessionMetadata = {}
-): Promise<{ accessToken: string; refreshToken: string; sessionId: string } | null> {
-  const result = await getDefaultStore().rotate(oldToken, metadata);
-  if (!result) return null;
-  return {
-    accessToken: generateAccessToken(result.sub, result.authMethod, result.sessionId),
-    refreshToken: result.token,
-    sessionId: result.sessionId,
-  };
-}
-
-/** Whether an access token's `session_id` still names a live session of `sub`. */
-export async function isSessionActive(sub: string, sessionId: string): Promise<boolean> {
-  return getDefaultStore().isSessionActive(sub, sessionId);
-}
-
-export async function revokeRefreshToken(token: string): Promise<void> {
-  await getDefaultStore().revoke(token);
-}
-
-export async function getRefreshTokenSub(token: string): Promise<string | null> {
-  return getDefaultStore().getSub(token);
-}
-
-export async function getRefreshTokenSessionId(token: string): Promise<string | null> {
-  return getDefaultStore().getSessionId(token);
-}
-
-export async function listSessions(sub: string): Promise<SessionInfo[]> {
-  return getDefaultStore().listSessions(sub);
-}
-
-export async function revokeSession(sub: string, sessionId: string): Promise<boolean> {
-  return getDefaultStore().revokeSession(sub, sessionId);
-}
-
-export async function revokeAllSessions(
-  sub: string,
-  keepSessionId?: string
-): Promise<number> {
-  return getDefaultStore().revokeAllSessions(sub, keepSessionId);
-}
+    co

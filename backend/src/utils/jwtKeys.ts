@@ -187,9 +187,13 @@ export function getCurrentKey(): SigningKey {
 /**
  * Finds a key by kid from the in-memory set (current + previous).
  * Returns null for unknown kids (token signed by a retired key).
+ *
+ * Rejects empty / non-string kids so a token with a missing or malformed
+ * `kid` header can never accidentally match a key whose kid is unset.
  */
 export function findKeyByKid(kid: string): SigningKey | null {
   ensureTestKeyIfApplicable();
+  if (typeof kid !== "string" || kid.length === 0) return null;
   if (currentKey?.kid === kid) return currentKey;
   if (previousKey?.kid === kid) return previousKey;
   return null;

@@ -62,6 +62,19 @@ function getClient(): CacheClient {
   return _client;
 }
 
+/**
+ * Builds a cache key that includes the user and network to prevent cross-user
+ * data leakage and cross-network collisions.
+ */
+function buildKey(contractId: string, method: string, args: string, userPublicKey?: string): string {
+  const base = `${KEY_PREFIX}${contractId}:${method}:${args}`;
+  // If user is provided, include it in the key for per-user scoping
+  if (userPublicKey) {
+    return `${base}:user:${userPublicKey}`;
+  }
+  return base;
+}
+
 async function ensureConnected(): Promise<CacheClient> {
   if (_lastConnectFailureAt > 0 && Date.now() - _lastConnectFailureAt < RECONNECT_COOLDOWN_MS) {
     throw new Error("Redis cache temporarily unavailable (reconnect cooldown)");
@@ -87,10 +100,6 @@ async function ensureConnected(): Promise<CacheClient> {
   }
   await _connectPromise;
   return client;
-}
-
-function buildKey(contractId: string, method: string, args: string): string {
-  return `${KEY_PREFIX}${contractId}:${method}:${args}`;
 }
 
 /**
@@ -219,6 +228,9 @@ export async function clearPendingTransaction(userPublicKey: string): Promise<vo
  * Returns the cached result for a simulate() call, or null on a miss.
  * `argsKey` should be a stable, compact representation of the call's
  * XDR args (e.g. base64-encoded).
+ * 
+ * When `userPublicKey` is provided, the cache key includes the user to prevent
+ * cross-user data leakage. The read-your-writes check is also scoped to this user.
  */
 export async function getCachedSimulate<T>(
   contractId: string,
@@ -228,7 +240,7 @@ export async function getCachedSimulate<T>(
 ): Promise<T | null> {
   try {
     const client = await ensureConnected();
-    const key = buildKey(contractId, method, argsKey);
+    const key = buildKey(contractId, method, argsKey, userPublicKey);
 
     // Read-your-writes: bypass cache if this user has a pending transaction
     if (userPublicKey && (await hasPendingTransaction(userPublicKey))) {
@@ -253,16 +265,20 @@ export async function getCachedSimulate<T>(
 /**
  * Stores a simulate() result.  Failures are swallowed so a Redis outage
  * degrades gracefully to un-cached behaviour.
+ * 
+ * When `userPublicKey` is provided, the cache key includes the user to prevent
+ * cross-user data leakage.
  */
 export async function setCachedSimulate(
   contractId: string,
   method: string,
   argsKey: string,
-  value: unknown
+  value: unknown,
+  userPublicKey?: string
 ): Promise<void> {
   try {
     const client = await ensureConnected();
-    await client.set(buildKey(contractId, method, argsKey), JSON.stringify(value), {
+    await client.set(buildKey(contractId, method, argsKey, userPublicKey), JSON.stringify(value), {
       EX: CACHE_TTL_SECONDS,
     });
   } catch (err) {

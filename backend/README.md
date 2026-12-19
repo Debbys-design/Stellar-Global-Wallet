@@ -16,12 +16,38 @@ npm run type-check
 The `.env.example` points at a real testnet contract with a demo user, so read
 endpoints work without deploying anything.
 
-## Slippage bounds
+## Startup configuration validation
 
-`utils/slippage.ts` computes minimum and maximum amounts from a slippage
-value. Slippage is validated at the edge: values below `0` or above the
-configured maximum (including `100%`, which would accept zero) are rejected
-with a stable error code rather than silently producing unsafe amounts.
+On startup the service validates every environment variable against a schema
+and prints a redacted summary of the resolved configuration (secrets and
+tokens are masked).
+
+- **Unknown variables fail fast.** Any variable using the project's expected
+  prefix that is not part of the schema (for example a typo such as
+  `STELLAR_CONTRACT_IDD`) is reported with a clear error and the process exits
+  instead of silently falling back to defaults.
+- **Redacted summary.** Validated values are logged at startup with sensitive
+  fields masked, so misconfiguration is visible without leaking secrets.
+
+## Database observability
+
+The DB layer (`src/db.ts`) exposes connection pool metrics and logs slow
+queries so pool exhaustion and pathological queries are visible in production.
+
+### Pool metrics
+
+Pool gauges are reported for the connection pool:
+
+- `db_pool_total` — total connections in the pool.
+- `db_pool_idle` — idle connections available for checkout.
+- `db_pool_waiting` — requests waiting for a connection (non-zero indicates
+  pool exhaustion).
+
+### Slow query logging
+
+Queries whose execution time exceeds a configurable threshold are logged with
+their duration and query text. Configure the threshold via the
+`DB_SLOW_QUERY_THRESHOLD_MS` environment variable (defaults to `500` ms).
 
 ## Testnet reset handling
 

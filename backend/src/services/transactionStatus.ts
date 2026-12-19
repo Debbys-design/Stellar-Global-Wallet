@@ -156,6 +156,39 @@ export class PgTransactionStore implements TransactionStore {
   }
 }
 
+/**
+ * In-process bus for dev/test: broadcasts status changes to subscribers within the same Node process.
+ * Used instead of Redis when NODE_ENV is not production.
+ */
+export class InProcessTransactionPublisher implements TransactionPublisher {
+  private subscribers: Map<string, (data: { hash: string; status: TransactionStatus; details?: any }) => void> = new Map();
+  private nextSubscriberId = 0;
+
+  /**
+   * Subscribe to transaction status updates.
+   * @returns Unsubscribe function
+   */
+  subscribe(callback: (data: { hash: string; status: TransactionStatus; details?: any }) => void): () => void {
+    const id = this.nextSubscriberId++;
+    this.subscribers.set(id, callback);
+    return () => this.subscribers.delete(id);
+  }
+
+  async publish(hash: string, status: TransactionStatus, details?: { ledger?: number; errorMessage?: string }): Promise<void> {
+    const data = { hash, status, details };
+    for (const callback of this.subscribers.values()) {
+      try {
+        callback(data);
+      } catch (err) {
+        console.error("[in-process-publisher] subscriber error:", err);
+      }
+    }
+  }
+}
+
+/**
+ * Redis-based publisher for production: broadcasts status changes across all instances connected to the same Redis.
+ */
 export class RedisTransactionPublisher implements TransactionPublisher {
   private client: RedisClientType | null = null;
   private channel: string;
@@ -186,9 +219,21 @@ export class RedisTransactionPublisher implements TransactionPublisher {
   }
 }
 
-/** Anything that can broadcast a status change (Redis in production, a no-op in dev). */
+/** Anything that can broadcast a status change. */
 export interface TransactionPublisher {
   publish(hash: string, status: TransactionStatus, details?: { ledger?: number; errorMessage?: string }): Promise<void>;
+}
+
+/**
+ * Factory function that returns the appropriate publisher based on environment.
+ * - Production: RedisTransactionPublisher for cross-instance communication
+ * - Dev/Test: InProcessTransactionPublisher for in-process communication
+ */
+export function createTransactionPublisher(channel: string = "transaction-status"): TransactionPublisher {
+  if (config.NODE_ENV === "production") {
+    return new RedisTransactionPublisher(channel);
+  }
+  return new InProcessTransactionPublisher();
 }
 
 export interface TransactionSubmitOptions {
